@@ -1,15 +1,53 @@
-import { Action, ActionPanel, Detail, Form, LocalStorage, showToast, Toast, useNavigation } from "@raycast/api";
+import { Action, ActionPanel, Detail, Icon, LocalStorage, showToast, Toast } from "@raycast/api";
 import { useEffect, useState } from "react";
-import { readFileSync } from "fs";
+import { copyFileSync, readFileSync, readdirSync } from "fs";
 import { homedir } from "os";
 import { join } from "path";
 
+const OPENCODE_DIR = join(homedir(), ".local/share/opencode");
+const AUTH_PATH = join(OPENCODE_DIR, "auth.json");
+
 function readAccessToken(): string {
-  const authPath = join(homedir(), ".local/share/opencode/auth.json");
-  const data = JSON.parse(readFileSync(authPath, "utf-8"));
+  const data = JSON.parse(readFileSync(AUTH_PATH, "utf-8"));
   const token = data?.anthropic?.access;
   if (!token) throw new Error("No anthropic.access token found in ~/.local/share/opencode/auth.json");
   return token;
+}
+
+// --- Auth file helpers ---
+
+interface AuthFile {
+  name: string; // e.g. "gmail"
+  path: string; // absolute path to auth-*.json
+}
+
+function listAuthFiles(): AuthFile[] {
+  try {
+    return readdirSync(OPENCODE_DIR)
+      .filter((f) => /^auth-.+\.json$/.test(f))
+      .map((f) => ({
+        name: f.replace(/^auth-/, "").replace(/\.json$/, ""),
+        path: join(OPENCODE_DIR, f),
+      }));
+  } catch {
+    return [];
+  }
+}
+
+function detectActiveAccount(): string | null {
+  try {
+    const activeContent = readFileSync(AUTH_PATH, "utf-8").trim();
+    const match = listAuthFiles().find((f) => {
+      try {
+        return readFileSync(f.path, "utf-8").trim() === activeContent;
+      } catch {
+        return false;
+      }
+    });
+    return match?.name ?? null;
+  } catch {
+    return null;
+  }
 }
 
 interface Bucket {
@@ -72,49 +110,8 @@ async function setCachedUsage(data: UsageResponse): Promise<number> {
   return now;
 }
 
-// --- Account name ---
-const ACCOUNT_NAME_KEY = "account-name";
-
-async function getAccountName(): Promise<string> {
-  return (await LocalStorage.getItem<string>(ACCOUNT_NAME_KEY)) ?? "Unknown account";
-}
-
-async function saveAccountName(name: string): Promise<void> {
-  await LocalStorage.setItem(ACCOUNT_NAME_KEY, name.trim());
-}
-
-interface EditAccountNameFormProps {
-  currentName: string;
-  onSave: (name: string) => void;
-}
-
-function EditAccountNameForm({ currentName, onSave }: EditAccountNameFormProps) {
-  const { pop } = useNavigation();
-
-  function handleSubmit(values: { name: string }) {
-    const trimmed = values.name.trim();
-    if (!trimmed) {
-      showToast({ style: Toast.Style.Failure, title: "Name cannot be empty" });
-      return;
-    }
-    saveAccountName(trimmed).then(() => {
-      onSave(trimmed);
-      pop();
-    });
-  }
-
-  return (
-    <Form
-      navigationTitle="Edit Account Name"
-      actions={
-        <ActionPanel>
-          <Action.SubmitForm title="Save" onSubmit={handleSubmit} />
-        </ActionPanel>
-      }
-    >
-      <Form.TextField id="name" title="Account Name" defaultValue={currentName} />
-    </Form>
-  );
+async function clearCachedUsage(): Promise<void> {
+  await Promise.all([LocalStorage.removeItem(CACHED_USAGE_KEY), LocalStorage.removeItem(LAST_FETCHED_AT_KEY)]);
 }
 
 // --- Usage ---
@@ -174,8 +171,8 @@ function section(title: string, bucket: Bucket): string {
   return [`## ${dot} ${title}`, "```", bar(pct, reset), "```"].join("\n");
 }
 
-function buildMarkdown(data: UsageResponse, accountName: string, fetchedAt: number): string {
-  const parts: string[] = [`# Claude Usage for ${accountName}`];
+function buildMarkdown(data: UsageResponse, accountName: string | null, fetchedAt: number): string {
+  const parts: string[] = [`# Claude Usage (${accountName ?? "unknown"})`];
 
   parts.push(section("Current Session (5h)", data.five_hour));
   parts.push(section("Weekly — All Models", data.seven_day));
@@ -201,10 +198,10 @@ let loadInFlight: Promise<void> | null = null;
 export default function Command() {
   const [md, setMd] = useState("Loading…");
   const [loading, setLoading] = useState(true);
-  const [accountName, setAccountName] = useState("Unknown account");
-  const { push } = useNavigation();
+  const [accountName, setAccountName] = useState<string | null>(null);
+  const [authFiles, setAuthFiles] = useState<AuthFile[]>([]);
 
-  async function load(name?: string, force = false) {
+  async function load(name?: string | null, force = false) {
     if (loadInFlight) {
       await loadInFlight;
       return;
@@ -213,14 +210,13 @@ export default function Command() {
     loadInFlight = new Promise<void>((r) => (resolve = r));
     try {
       const token = readAccessToken();
-      const resolvedName = name ?? (await getAccountName());
+      const resolvedName = name !== undefined ? name : detectActiveAccount();
       setAccountName(resolvedName);
 
       const cached = await getCachedUsage();
       const age = cached ? Date.now() - cached.fetchedAt : Infinity;
 
       if (!force && cached && age < RATE_LIMIT_MS) {
-        // Serve from cache — no network call needed
         setMd(buildMarkdown(cached.data, resolvedName, cached.fetchedAt));
         setLoading(false);
         return;
@@ -258,7 +254,7 @@ export default function Command() {
       setMd(buildMarkdown(data, resolvedName, fetchedAt));
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      setMd(`# ❌ Error\n\n${msg}`);
+      setMd(`# Error\n\n${msg}`);
       showToast({ style: Toast.Style.Failure, title: "Failed", message: msg.split("\n")[0] });
     } finally {
       setLoading(false);
@@ -267,21 +263,23 @@ export default function Command() {
     }
   }
 
+  async function switchAccount(file: AuthFile) {
+    try {
+      copyFileSync(file.path, AUTH_PATH);
+      await Promise.all([clearCachedUsage(), clearRateLimitedUntil()]);
+      setLoading(true);
+      await load(file.name, true);
+      showToast({ style: Toast.Style.Success, title: `Switched to ${file.name}` });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      showToast({ style: Toast.Style.Failure, title: "Switch failed", message: msg });
+    }
+  }
+
   useEffect(() => {
+    setAuthFiles(listAuthFiles());
     load();
   }, []);
-
-  function openEditForm() {
-    push(
-      <EditAccountNameForm
-        currentName={accountName}
-        onSave={(name) => {
-          setAccountName(name);
-          load(name);
-        }}
-      />,
-    );
-  }
 
   return (
     <Detail
@@ -297,7 +295,18 @@ export default function Command() {
               load(accountName, true);
             }}
           />
-          <Action title="Edit Account Name" shortcut={{ modifiers: [], key: "return" }} onAction={openEditForm} />
+          {authFiles.length > 0 && (
+            <ActionPanel.Submenu title="Switch Account" shortcut={{ modifiers: ["cmd"], key: "s" }}>
+              {authFiles.map((f) => (
+                <Action
+                  key={f.name}
+                  title={f.name}
+                  icon={f.name === accountName ? Icon.CircleProgress100 : Icon.Circle}
+                  onAction={() => switchAccount(f)}
+                />
+              ))}
+            </ActionPanel.Submenu>
+          )}
         </ActionPanel>
       }
     />
