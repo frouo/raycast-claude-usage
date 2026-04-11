@@ -36,6 +36,12 @@ function writeAuthFile(path: string, data: AuthFile): void {
 let refreshInFlight: Promise<string> | null = null;
 
 async function refreshAccessToken(refreshToken: string): Promise<string> {
+  const toast = await showToast({
+    style: Toast.Style.Animated,
+    title: "Refreshing token",
+    message: "Calling Claude platform…",
+  });
+
   const response = await fetch(TOKEN_URL, {
     method: "POST",
     headers: {
@@ -55,6 +61,9 @@ async function refreshAccessToken(refreshToken: string): Promise<string> {
 
   if (!response.ok) {
     const msg = `Token refresh failed: HTTP ${response.status} — ${text.slice(0, 300)}`;
+    toast.style = Toast.Style.Failure;
+    toast.title = "Token refresh failed";
+    toast.message = `HTTP ${response.status}`;
     throw new Error(msg);
   }
 
@@ -88,6 +97,10 @@ async function refreshAccessToken(refreshToken: string): Promise<string> {
       // ignore unreadable backup files
     }
   }
+
+  toast.style = Toast.Style.Success;
+  toast.title = "Token refreshed";
+  toast.message = undefined;
 
   return json.access_token;
 }
@@ -223,6 +236,13 @@ async function fetchUsage(): Promise<UsageResponse> {
     });
 
   let token = await getValidAccessToken();
+
+  const toast = await showToast({
+    style: Toast.Style.Animated,
+    title: "Fetching usage",
+    message: "Calling Claude API…",
+  });
+
   let res = await doFetch(token);
 
   // On 401, force a refresh (token may have expired between our check and the request)
@@ -230,7 +250,12 @@ async function fetchUsage(): Promise<UsageResponse> {
     await res.body?.cancel();
     const data = readAuthFile(AUTH_PATH);
     const refresh = data?.anthropic?.refresh;
-    if (!refresh) throw new Error("HTTP 401 — token expired and no refresh token available");
+    if (!refresh) {
+      toast.style = Toast.Style.Failure;
+      toast.title = "Fetch failed";
+      toast.message = "HTTP 401 — no refresh token";
+      throw new Error("HTTP 401 — token expired and no refresh token available");
+    }
     token = await refreshAccessToken(refresh);
     res = await doFetch(token);
   }
@@ -243,12 +268,25 @@ async function fetchUsage(): Promise<UsageResponse> {
     const retryAfterSeconds = retryAfter != null ? Number(retryAfter) : undefined;
     const until = await setRateLimitedUntil(isNaN(retryAfterSeconds as number) ? undefined : retryAfterSeconds);
     const waitMin = Math.ceil((until - Date.now()) / 60_000);
+    toast.style = Toast.Style.Failure;
+    toast.title = "Fetch failed";
+    toast.message = `HTTP 429 — retry in ~${waitMin}m`;
     throw new Error(
       `HTTP 429 — rate limited by the API. Retry in ~${waitMin}m.\n\`\`\`\n${text.slice(0, 600)}\n\`\`\``,
     );
   }
 
-  if (!res.ok) throw new Error(`HTTP ${res.status}\n\`\`\`\n${text.slice(0, 600)}\n\`\`\``);
+  if (!res.ok) {
+    toast.style = Toast.Style.Failure;
+    toast.title = "Fetch failed";
+    toast.message = `HTTP ${res.status}`;
+    throw new Error(`HTTP ${res.status}\n\`\`\`\n${text.slice(0, 600)}\n\`\`\``);
+  }
+
+  toast.style = Toast.Style.Success;
+  toast.title = "Usage fetched";
+  toast.message = undefined;
+
   const data = JSON.parse(text);
   return data;
 }
