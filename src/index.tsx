@@ -1,34 +1,131 @@
 import { Action, ActionPanel, Detail, Icon, LocalStorage, showToast, Toast } from "@raycast/api";
 import { useEffect, useState } from "react";
-import { copyFileSync, readFileSync, readdirSync } from "fs";
+import { copyFileSync, readFileSync, readdirSync, writeFileSync } from "fs";
 import { homedir } from "os";
 import { join } from "path";
 
 const OPENCODE_DIR = join(homedir(), ".local/share/opencode");
 const AUTH_PATH = join(OPENCODE_DIR, "auth.json");
 
-function readAccessToken(): string {
-  const data = JSON.parse(readFileSync(AUTH_PATH, "utf-8"));
-  const token = data?.anthropic?.access;
-  if (!token) throw new Error("No anthropic.access token found in ~/.local/share/opencode/auth.json");
-  return token;
+// --- OAuth constants (from opencode-anthropic-auth) ---
+const CLIENT_ID = "9d1c250a-e61b-44d9-88ed-5944d1962f5e";
+const TOKEN_URL = "https://platform.claude.com/v1/oauth/token";
+const TOKEN_EXPIRY_BUFFER_MS = 60_000; // refresh 60s before actual expiry
+
+interface AuthEntry {
+  type: string;
+  access?: string;
+  refresh?: string;
+  expires?: number;
+}
+
+interface AuthFile {
+  anthropic: AuthEntry;
+  [key: string]: unknown;
+}
+
+function readAuthFile(path: string): AuthFile {
+  return JSON.parse(readFileSync(path, "utf-8")) as AuthFile;
+}
+
+function writeAuthFile(path: string, data: AuthFile): void {
+  writeFileSync(path, JSON.stringify(data, null, 2), "utf-8");
+}
+
+// Inflight refresh mutex — prevents concurrent refresh races
+let refreshInFlight: Promise<string> | null = null;
+
+async function refreshAccessToken(refreshToken: string): Promise<string> {
+  const response = await fetch(TOKEN_URL, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Accept: "application/json, text/plain, */*",
+      "User-Agent": "axios/1.13.6",
+    },
+    body: JSON.stringify({
+      grant_type: "refresh_token",
+      refresh_token: refreshToken,
+      client_id: CLIENT_ID,
+    }),
+  });
+
+  const text = await response.text();
+  console.log(`Token refresh response (${response.status}):`, text);
+
+  if (!response.ok) {
+    const msg = `Token refresh failed: HTTP ${response.status} — ${text.slice(0, 300)}`;
+    throw new Error(msg);
+  }
+
+  const json = JSON.parse(text) as {
+    access_token: string;
+    refresh_token: string;
+    expires_in: number;
+  };
+
+  const updatedEntry: AuthEntry = {
+    type: "oauth",
+    access: json.access_token,
+    refresh: json.refresh_token,
+    expires: Date.now() + json.expires_in * 1000,
+  };
+
+  // Write back to auth.json
+  const current = readAuthFile(AUTH_PATH);
+  current.anthropic = updatedEntry;
+  writeAuthFile(AUTH_PATH, current);
+
+  // Also update the matching auth-*.json backup file (matched by old refresh token)
+  for (const f of listAuthFiles()) {
+    try {
+      const backup = readAuthFile(f.path);
+      if (backup.anthropic?.refresh === refreshToken) {
+        backup.anthropic = updatedEntry;
+        writeAuthFile(f.path, backup);
+      }
+    } catch {
+      // ignore unreadable backup files
+    }
+  }
+
+  return json.access_token;
+}
+
+async function getValidAccessToken(): Promise<string> {
+  const data = readAuthFile(AUTH_PATH);
+  const entry = data?.anthropic;
+  if (!entry?.access) throw new Error("No anthropic.access token found in ~/.local/share/opencode/auth.json");
+
+  const isExpired = entry.expires != null && entry.expires - TOKEN_EXPIRY_BUFFER_MS < Date.now();
+
+  if (!isExpired) return entry.access;
+
+  if (!entry.refresh) throw new Error("Access token expired and no refresh token available in auth.json");
+
+  if (!refreshInFlight) {
+    refreshInFlight = refreshAccessToken(entry.refresh).finally(() => {
+      refreshInFlight = null;
+    });
+  }
+  return refreshInFlight;
 }
 
 // --- Auth file helpers ---
 
-interface AuthFile {
+interface AuthFileEntry {
   name: string; // e.g. "gmail"
   path: string; // absolute path to auth-*.json
 }
 
-function listAuthFiles(): AuthFile[] {
+function listAuthFiles(): AuthFileEntry[] {
   try {
     return readdirSync(OPENCODE_DIR)
       .filter((f) => /^auth-.+\.json$/.test(f))
       .map((f) => ({
         name: f.replace(/^auth-/, "").replace(/\.json$/, ""),
         path: join(OPENCODE_DIR, f),
-      }));
+      })) as AuthFileEntry[];
   } catch {
     return [];
   }
@@ -115,14 +212,28 @@ async function clearCachedUsage(): Promise<void> {
 }
 
 // --- Usage ---
-async function fetchUsage(token: string): Promise<UsageResponse> {
-  const res = await fetch("https://api.anthropic.com/api/oauth/usage", {
-    headers: {
-      Authorization: `Bearer ${token}`,
-      "anthropic-beta": "oauth-2025-04-20",
-      "Content-Type": "application/json",
-    },
-  });
+async function fetchUsage(): Promise<UsageResponse> {
+  const doFetch = async (token: string) =>
+    fetch("https://api.anthropic.com/api/oauth/usage", {
+      headers: {
+        Authorization: `Bearer ${token}`,
+        "anthropic-beta": "oauth-2025-04-20",
+        "Content-Type": "application/json",
+      },
+    });
+
+  let token = await getValidAccessToken();
+  let res = await doFetch(token);
+
+  // On 401, force a refresh (token may have expired between our check and the request)
+  if (res.status === 401) {
+    await res.body?.cancel();
+    const data = readAuthFile(AUTH_PATH);
+    const refresh = data?.anthropic?.refresh;
+    if (!refresh) throw new Error("HTTP 401 — token expired and no refresh token available");
+    token = await refreshAccessToken(refresh);
+    res = await doFetch(token);
+  }
 
   const text = await res.text();
   console.log(`Claude Usage API response (${res.status}):`, text);
@@ -199,7 +310,7 @@ export default function Command() {
   const [md, setMd] = useState("Loading…");
   const [loading, setLoading] = useState(true);
   const [accountName, setAccountName] = useState<string | null>(null);
-  const [authFiles, setAuthFiles] = useState<AuthFile[]>([]);
+  const [authFiles, setAuthFiles] = useState<AuthFileEntry[]>([]);
 
   async function load(name?: string | null, force = false) {
     if (loadInFlight) {
@@ -209,7 +320,6 @@ export default function Command() {
     let resolve!: () => void;
     loadInFlight = new Promise<void>((r) => (resolve = r));
     try {
-      const token = readAccessToken();
       const resolvedName = name !== undefined ? name : detectActiveAccount();
       setAccountName(resolvedName);
 
@@ -248,7 +358,7 @@ export default function Command() {
         return;
       }
 
-      const data = await fetchUsage(token);
+      const data = await fetchUsage();
       await clearRateLimitedUntil();
       const fetchedAt = await setCachedUsage(data);
       setMd(buildMarkdown(data, resolvedName, fetchedAt));
@@ -263,7 +373,7 @@ export default function Command() {
     }
   }
 
-  async function switchAccount(file: AuthFile) {
+  async function switchAccount(file: AuthFileEntry) {
     try {
       copyFileSync(file.path, AUTH_PATH);
       await Promise.all([clearCachedUsage(), clearRateLimitedUntil()]);
