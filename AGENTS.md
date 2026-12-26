@@ -2,7 +2,7 @@
 
 ## What this is
 
-A single-command Raycast extension (macOS only) that displays Claude.ai plan usage limits. The entire UI lives in `src/index.tsx`.
+A Raycast extension (macOS only) that displays Claude.ai plan usage limits, as a view (`src/index.tsx`) and a menu bar item (`src/menubar.tsx`). Login, cache and API code is shared in `src/usage.ts`.
 
 ## Dev commands
 
@@ -23,14 +23,15 @@ npm run publish    # uses npx @raycast/api@latest publish
 
 ## Runtime prerequisite
 
-The extension reads `~/.local/share/opencode/auth.json` at startup and extracts `anthropic.access` as the Bearer token. If that file is absent or the key is missing, the extension shows an error. This is the only external dependency — no `.env`, no additional config.
+OpenCode 2 at `~/.opencode/bin/opencode`, with a Claude OAuth account (`opencode auth login anthropic`).
 
 ## Architecture
 
-- Single entry point: `src/index.tsx` — no subdirectories, no shared modules.
-- Uses `@raycast/api` (`Detail`, `Form`, `LocalStorage`, `ActionPanel`) and `@raycast/utils`.
+- Accounts come from `opencode auth export anthropic`, switching uses `opencode auth switch anthropic <id>`.
+- OpenCode owns the tokens: never refresh them here (it could invalidate OpenCode's login) and never log the export output.
 - Calls `https://api.anthropic.com/api/oauth/usage` with header `anthropic-beta: oauth-2025-04-20`.
-- Account name is persisted via Raycast `LocalStorage` (key `account-name`).
+- Cache and 429 backoff are stored per account in Raycast `LocalStorage`. Data under 1 minute old is reused unless refresh is forced; a 429 backoff is never bypassed.
+- The menu bar refreshes every 30 minutes.
 
 ## Style
 

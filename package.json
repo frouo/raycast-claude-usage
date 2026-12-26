@@ -3,7 +3,7 @@
   "name": "claude-usage",
   "title": "Claude Usage",
   "description": "Shows Claude.ai plan usage limits",
-  "icon": "extension-icon.png",
+  "icon": "claude-icon.png",
   "author": "frouo",
   "platforms": [
     "macOS"
@@ -18,6 +18,13 @@
       "title": "Claude Usage",
       "description": "View Claude.ai session and weekly usage limits",
       "mode": "view"
+    },
+    {
+      "name": "menubar",
+      "title": "Claude Usage Menu Bar",
+      "description": "Show the current session usage in the menu bar",
+      "mode": "menu-bar",
+      "interval": "30m"
     }
   ],
   "dependencies": {
