@@ -1,5 +1,9 @@
 # Claude Usage Changelog
 
+## [Rename account] - 2026-12-28
+
+- Rename the current OpenCode account with `⌘⇧R`
+
 ## [OpenCode 2 and menu bar] - 2026-12-26
 
 - Read and switch accounts through OpenCode 2

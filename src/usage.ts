@@ -29,6 +29,18 @@ export async function listAccounts(): Promise<Account[]> {
   }
 }
 
+export async function renameAccount(accountId: string, label: string): Promise<void> {
+  // `opencode auth` has no rename subcommand
+  await run(OPENCODE_BIN, [
+    "api",
+    "credential.update",
+    "--param",
+    `credentialID=${accountId}`,
+    "--data",
+    JSON.stringify({ label }),
+  ]);
+}
+
 export interface Bucket {
   utilization: number; // 0–100
   resets_at: string; // ISO 8601

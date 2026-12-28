@@ -27,7 +27,7 @@ OpenCode 2 at `~/.opencode/bin/opencode`, with a Claude OAuth account (`opencode
 
 ## Architecture
 
-- Accounts come from `opencode auth export anthropic`, switching uses `opencode auth switch anthropic <id>`.
+- Accounts come from `opencode auth export anthropic`, switching uses `opencode auth switch anthropic <id>`, renaming uses `opencode api credential.update` (`auth` has no rename).
 - OpenCode owns the tokens: never refresh them here (it could invalidate OpenCode's login) and never log the export output.
 - Calls `https://api.anthropic.com/api/oauth/usage` with header `anthropic-beta: oauth-2025-04-20`.
 - Cache and 429 backoff are stored per account in Raycast `LocalStorage`. Data under 1 minute old is reused unless refresh is forced; a 429 backoff is never bypassed.

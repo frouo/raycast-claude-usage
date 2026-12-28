@@ -1,4 +1,15 @@
-import { Action, ActionPanel, Detail, Icon, launchCommand, LaunchType, showToast, Toast } from "@raycast/api";
+import {
+  Action,
+  ActionPanel,
+  Detail,
+  Form,
+  Icon,
+  launchCommand,
+  LaunchType,
+  showToast,
+  Toast,
+  useNavigation,
+} from "@raycast/api";
 import { useEffect, useState } from "react";
 import {
   Account,
@@ -11,6 +22,7 @@ import {
   listAccounts,
   OPENCODE_BIN,
   RATE_LIMIT_MS,
+  renameAccount,
   run,
   setCachedUsage,
   UsageResponse,
@@ -65,6 +77,52 @@ async function refreshMenuBar() {
   } catch {
     // the menu bar command is disabled
   }
+}
+
+function RenameForm({ account, onRenamed }: { account: Account; onRenamed: (label: string) => Promise<void> }) {
+  const { pop } = useNavigation();
+  const [error, setError] = useState<string>();
+  const [submitting, setSubmitting] = useState(false);
+
+  async function submit(values: { label: string }) {
+    if (submitting) return;
+    const label = values.label.trim();
+    if (!label) {
+      setError("Enter a name");
+      return;
+    }
+    setSubmitting(true);
+    try {
+      await renameAccount(account.id, label);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      showToast({ style: Toast.Style.Failure, title: "Rename failed", message: msg });
+      setSubmitting(false);
+      return;
+    }
+    pop();
+    await onRenamed(label);
+  }
+
+  return (
+    <Form
+      navigationTitle="Rename Account"
+      isLoading={submitting}
+      actions={
+        <ActionPanel>
+          <Action.SubmitForm title="Rename" onSubmit={submit} />
+        </ActionPanel>
+      }
+    >
+      <Form.TextField
+        id="label"
+        title="Name"
+        defaultValue={account.label}
+        error={error}
+        onChange={() => setError(undefined)}
+      />
+    </Form>
+  );
 }
 
 export default function Command() {
@@ -151,9 +209,19 @@ export default function Command() {
     }
   }
 
+  async function onRenamed(label: string) {
+    setLoading(true);
+    await loadInFlight;
+    await load();
+    await refreshMenuBar();
+    showToast({ style: Toast.Style.Success, title: `Renamed to ${label}` });
+  }
+
   useEffect(() => {
     load();
   }, []);
+
+  const activeAccount = accounts.find((a) => a.id === activeId);
 
   return (
     <Detail
@@ -180,6 +248,13 @@ export default function Command() {
                 />
               ))}
             </ActionPanel.Submenu>
+          )}
+          {activeAccount && (
+            <Action.Push
+              title="Rename Current Account"
+              shortcut={{ modifiers: ["cmd", "shift"], key: "r" }}
+              target={<RenameForm account={activeAccount} onRenamed={onRenamed} />}
+            />
           )}
         </ActionPanel>
       }
